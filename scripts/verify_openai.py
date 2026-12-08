@@ -14,8 +14,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agent.config import get_settings  # noqa: E402
+import tempfile  # noqa: E402
+import uuid  # noqa: E402
+
 from agent.errors import ChefError  # noqa: E402
+from agent.llm import platform_credential  # noqa: E402
 from agent.runner import run_chef  # noqa: E402
+from agent.workspace import Workspace  # noqa: E402
 from agent.voice import synthesize, transcribe  # noqa: E402
 
 PROMPT = "Create a single-page tip calculator using HTML, CSS and vanilla JavaScript in separate files."
@@ -48,8 +53,11 @@ def main() -> int:
             print(f"  ERROR {e['code']}: {e['message']}")
 
     print("\n== Agent workflow ==")
-    run = run_chef(PROMPT, on_event=on_event)
-    print(f"status={run['status']} elapsed={run['elapsed_s']}s tokens={run['tokens']}")
+    # Uses the platform key directly and a throwaway workspace; nothing is written to the database.
+    cred = platform_credential()
+    ws = Workspace.for_project(uuid.uuid4(), uuid.uuid4(), root=Path(tempfile.mkdtemp(prefix="chef-verify-")))
+    run = run_chef(PROMPT, workspace=ws, credential=cred, on_event=on_event)
+    print(f"status={run.status} elapsed={run.elapsed_s}s files={len(run.files_changed)}")
     for agent in ("planner", "architect", "coder", "validator"):
         ok = calls.get(agent, 0) > 0
         print(f"  {'PASS' if ok else 'FAIL'}  {agent} communicated with OpenAI ({calls.get(agent, 0)} call(s))")
@@ -58,9 +66,9 @@ def main() -> int:
 
     print("\n== Voice round trip ==")
     try:
-        audio = synthesize("Build a markdown note taking app with dark mode.")
+        audio = synthesize("Build a markdown note taking app with dark mode.", cred)
         print(f"  PASS  text-to-speech returned {len(audio)} bytes of mp3")
-        text = transcribe(audio, "speech.mp3", "audio/mpeg")
+        text, _ = transcribe(audio, "speech.mp3", "audio/mpeg", cred)
         print(f"  PASS  speech-to-text: {text!r}")
     except ChefError as e:
         print(f"  FAIL  voice: {e.code}: {e.message}")
