@@ -1,15 +1,12 @@
-"""Chef AI 2.0 — FastAPI server.
+"""Chef — FastAPI server (multi-user).
 
-* ``WS  /ws``                       run the agent workflow and stream real execution events
-* ``GET /api/config``               public (non-secret) runtime configuration
-* ``GET /api/projects``             project history
-* ``GET /api/projects/{id}``        project detail (plan, runs, files)
-* ``GET /api/projects/{id}/file``   file content
-* ``GET /api/projects/{id}/download`` ZIP of the project
-* ``POST /api/projects/{id}/reveal``  open the folder in the OS file manager (localhost only)
-* ``DELETE /api/projects/{id}``
-* ``POST /api/voice/transcribe``    speech → text
-* ``POST /api/voice/speak``         text → speech (mp3)
+Public:        /health, /api/config, /api/auth/register|login|verify-email
+Authenticated: /api/auth/me|logout, /api/account/*, /api/projects/*, /api/voice/*, WS /ws
+Admin:         /api/admin/*
+
+Authentication is an HttpOnly session cookie; state-changing requests also
+carry the per-session CSRF token in ``X-CSRF-Token``. Every project lookup is
+scoped to the signed-in user.
 """
 
 from __future__ import annotations
@@ -20,20 +17,34 @@ import os
 import subprocess
 import sys
 import threading
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Optional
 
 import uvicorn
-from fastapi import FastAPI, File, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy import text
+from sqlalchemy.orm import Session
 
 from agent.config import get_settings
 from agent.errors import ChefError, to_chef_error
 from agent.events import now_ms
-from agent.runner import MAX_PROMPT_CHARS, run_chef
+from agent.runner import MAX_PROMPT_CHARS
 from agent.voice import MAX_AUDIO_BYTES, MAX_TTS_CHARS, synthesize, transcribe
-from agent.workspace import Workspace
+from app import account, admin, auth
+from app.config import get_app_settings
+from app.credentials import resolve_credential
+from app.db import get_db, session_scope
+from app.deps import SESSION_COOKIE, assert_ready, load_session, require_ready_user
+from app.models import User
+from app.ratelimit import enforce, prune_expired
+from app.runs import (delete_project, execute_run, get_owned_project, prepare_run, project_cards, project_detail,
+                      recover_interrupted_runs, slots, workspace_of)
+from app.usage import record_usage
 
 logging.basicConfig(level=os.getenv("CHEF_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
@@ -41,21 +52,65 @@ for noisy in ("httpx", "openai", "httpcore"):
     logging.getLogger(noisy).setLevel(logging.WARNING)
 log = logging.getLogger("chef.server")
 
-settings = get_settings()
-app = FastAPI(title="Chef AI", version="2.0.0")
+FRONTEND_DIST = Path(__file__).parent / "frontend" / "dist"
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    s = get_app_settings()
+    if s.env_source != "explicit":
+        log.warning("Running in %s mode (%s). Set CHEF_ENV explicitly to silence this.", s.env, s.env_source)
+    if not s.encryption_configured:
+        log.warning("CHEF_ENCRYPTION_KEY is not set: users cannot save personal API keys.")
+    if s.is_production and not s.cookie_secure:
+        log.warning("CHEF_COOKIE_SECURE is off in production: session cookies will be sent over plain HTTP.")
+    try:
+        recovered = await asyncio.to_thread(recover_interrupted_runs, s.single_instance)
+        if recovered:
+            log.info("Marked %d interrupted run(s) as failed.", recovered)
+        await asyncio.to_thread(prune_expired)
+    except Exception as exc:  # database down: health reports it; requests fail with a safe error
+        log.error("Startup recovery skipped: %s", type(exc).__name__)
+    yield
+
+
+app = FastAPI(title="Chef", version="3.0.0", lifespan=lifespan,
+              docs_url=None if get_app_settings().is_production else "/docs", redoc_url=None, openapi_url=None
+              if get_app_settings().is_production else "/openapi.json")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.allowed_origins,
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "DELETE"],
-    allow_headers=["Content-Type"],
+    allow_origins=get_app_settings().allowed_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Content-Type", "X-CSRF-Token"],
 )
 
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)")
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    if get_app_settings().is_production:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
+
+
 STATUS_BY_CODE = {
-    "not_found": 404, "invalid_project": 400, "invalid_path": 400, "busy": 409,
+    "unauthenticated": 401, "csrf_failed": 403, "forbidden_origin": 403, "forbidden": 403, "account_disabled": 403,
+    "password_change_required": 403, "email_unverified": 403, "last_admin": 409, "not_applicable": 400,
+    "not_found": 404, "invalid_project": 400, "invalid_path": 400, "busy": 409, "server_busy": 503,
+    "email_taken": 409, "weak_password": 400, "validation_error": 400, "invalid_credentials": 401,
+    "account_locked": 423, "registration_closed": 403, "invalid_token": 400,
+    "api_key_required": 412, "api_key_invalid": 412, "api_key_rejected": 400, "invalid_key_format": 400,
+    "credential_corrupt": 409, "encryption_unavailable": 503,
     "missing_api_key": 503, "auth_failed": 502, "rate_limited": 429, "quota_exceeded": 429,
     "audio_too_large": 413, "unsupported_audio": 415, "empty_audio": 400, "no_speech": 422,
-    "empty_text": 400, "forbidden": 403,
+    "empty_text": 400, "invalid_prompt": 400,
 }
 
 
@@ -64,91 +119,115 @@ async def chef_error_handler(_: Request, exc: ChefError):
     return JSONResponse({"error": exc.to_dict()}, status_code=STATUS_BY_CODE.get(exc.code, 500))
 
 
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(_: Request, exc: RequestValidationError):
+    first = exc.errors()[0] if exc.errors() else {}
+    field = ".".join(str(p) for p in first.get("loc", [])[1:]) or "request"
+    message = str(first.get("msg", "Invalid request.")).removeprefix("Value error, ")
+    # Never echo the submitted input back (it may contain a password or key).
+    return JSONResponse({"error": {"code": "validation_error", "message": f"{field}: {message}", "retryable": False}},
+                        status_code=422)
+
+
 @app.exception_handler(Exception)
 async def unhandled_error_handler(_: Request, exc: Exception):
     log.exception("Unhandled error")
     return JSONResponse({"error": to_chef_error(exc).to_dict()}, status_code=500)
 
 
+app.include_router(auth.router)
+app.include_router(account.router)
+app.include_router(admin.router)
+
+
 # ── Health & config ──────────────────────────────────────────────────────────
-@app.get("/")
-async def root():
-    return {"service": "Chef AI", "version": "2.0.0", "status": "running"}
-
-
 @app.get("/health")
 async def health():
-    return {"status": "ok", "openai_configured": settings.openai_configured}
+    def db_ok() -> bool:
+        try:
+            with session_scope() as db:
+                db.execute(text("select 1"))
+            return True
+        except Exception:
+            return False
+
+    ok = await asyncio.to_thread(db_ok)
+    return JSONResponse({"status": "ok" if ok else "degraded", "database": ok}, status_code=200 if ok else 503)
 
 
 @app.get("/api/config")
-async def config():
-    return settings.public_view()
+async def public_config():
+    a, s = get_settings(), get_app_settings()
+    return {"model": a.model, "stt_model": a.stt_model, "tts_model": a.tts_model, "tts_voice": a.tts_voice,
+            "max_repair_rounds": a.max_repair_rounds, "max_files": a.max_files,
+            "email_verification": s.email_enabled, "environment": s.env,
+            "api_keys_supported": s.encryption_configured}
 
 
-# ── Projects ─────────────────────────────────────────────────────────────────
+# ── Projects (owner-scoped) ──────────────────────────────────────────────────
 @app.get("/api/projects")
-async def list_projects():
-    return {"projects": [m.card() for m in Workspace.list_all()]}
+def list_projects(q: str = Query("", max_length=120), user: User = Depends(require_ready_user), db: Session = Depends(get_db)):
+    return {"projects": project_cards(db, user, q)}
 
 
 @app.get("/api/projects/{project_id}")
-async def get_project(project_id: str):
-    return Workspace.open(project_id).detail()
+def get_project(project_id: str, user: User = Depends(require_ready_user), db: Session = Depends(get_db)):
+    return project_detail(db, get_owned_project(db, user, project_id))
 
 
 @app.get("/api/projects/{project_id}/file")
-async def get_file(project_id: str, path: str = Query(..., max_length=200)):
-    ws = Workspace.open(project_id)
-    content = ws.read_text(path)
+def get_file(project_id: str, path: str = Query(..., max_length=200), user: User = Depends(require_ready_user),
+             db: Session = Depends(get_db)):
+    project = get_owned_project(db, user, project_id)
+    content = workspace_of(project).read_text(path)
     if content is None:
         raise ChefError("not_found", "File not found.")
-    return {"path": path, "content": content, "summary": ws.meta.file_summaries.get(path, "")}
+    return {"path": path, "content": content, "summary": (project.file_summaries or {}).get(path, "")}
 
 
 @app.get("/api/projects/{project_id}/download")
-async def download_project(project_id: str):
-    ws = Workspace.open(project_id)
-    data = await asyncio.to_thread(ws.zip_bytes)
-    safe_name = "".join(c if c.isalnum() or c in "-_" else "-" for c in ws.meta.name).strip("-")[:60] or ws.id
+def download_project(project_id: str, user: User = Depends(require_ready_user), db: Session = Depends(get_db)):
+    project = get_owned_project(db, user, project_id)
+    data = workspace_of(project).zip_bytes(project.name)
+    safe = "".join(c if c.isalnum() or c in "-_" else "-" for c in project.name).strip("-")[:60] or "project"
     return Response(data, media_type="application/zip",
-                    headers={"Content-Disposition": f'attachment; filename="{safe_name}.zip"'})
+                    headers={"Content-Disposition": f'attachment; filename="{safe}.zip"', "Cache-Control": "no-store"})
 
 
 @app.post("/api/projects/{project_id}/reveal")
-async def reveal_project(project_id: str, request: Request):
-    """Open the project folder in the local file manager. Only for requests from this machine."""
-    if not request.client or request.client.host not in ("127.0.0.1", "::1", "localhost"):
-        raise ChefError("forbidden", "Opening folders is only available when Chef runs locally.")
-    ws = Workspace.open(project_id)
-    path = str(ws.files_dir)
+def reveal_project(project_id: str, request: Request, user: User = Depends(require_ready_user),
+                   db: Session = Depends(get_db)):
+    """Open the folder in the server's file manager: development only, on the same machine, admins only."""
+    host = request.client.host if request.client else ""
+    if get_app_settings().is_production or host not in ("127.0.0.1", "::1") or not user.is_admin:
+        raise ChefError("forbidden", "Opening folders is only available to an administrator running Chef locally.")
+    path = str(workspace_of(get_owned_project(db, user, project_id)).ensure().files_dir)
     if sys.platform.startswith("win"):
-        os.startfile(path)  # type: ignore[attr-defined]  # opens Explorer; no shell involved
+        os.startfile(path)  # type: ignore[attr-defined]  # no shell involved
     else:
-        opener = "open" if sys.platform == "darwin" else "xdg-open"
-        subprocess.Popen([opener, path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return {"opened": True, "path": path}
+        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", path],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return {"opened": True}
 
 
 @app.delete("/api/projects/{project_id}")
-async def delete_project(project_id: str):
-    ws = Workspace.open(project_id)
-    lock = ws.lock()
-    if not lock.acquire(blocking=False):
-        raise ChefError("busy", "This project has a run in progress.")
-    try:
-        await asyncio.to_thread(ws.delete)
-    finally:
-        lock.release()
+def remove_project(project_id: str, user: User = Depends(require_ready_user),
+                   db: Session = Depends(get_db)):
+    delete_project(db, get_owned_project(db, user, project_id))
     return {"deleted": project_id}
 
 
-# ── Voice ────────────────────────────────────────────────────────────────────
+# ── Voice (uses the caller's resolved credential) ────────────────────────────
 @app.post("/api/voice/transcribe")
-async def voice_transcribe(audio: UploadFile = File(...)):
+async def voice_transcribe(audio: UploadFile = File(...),
+                           user: User = Depends(require_ready_user), db: Session = Depends(get_db)):
+    await asyncio.to_thread(enforce, "voice", f"user:{user.id}")
+    credential = resolve_credential(db, user)
     data = await audio.read(MAX_AUDIO_BYTES + 1)
-    text = await asyncio.to_thread(transcribe, data, audio.filename or "", audio.content_type or "")
-    return {"text": text}
+    text_out, usage = await asyncio.to_thread(transcribe, data, audio.filename or "", audio.content_type or "", credential)
+    record_usage(db, user_id=user.id, kind="transcription", model=get_settings().stt_model,
+                 credential_source=credential.source, **usage)
+    return {"text": text_out}
 
 
 class SpeakRequest(BaseModel):
@@ -157,8 +236,13 @@ class SpeakRequest(BaseModel):
 
 
 @app.post("/api/voice/speak")
-async def voice_speak(body: SpeakRequest):
-    audio = await asyncio.to_thread(synthesize, body.text, body.voice)
+async def voice_speak(body: SpeakRequest, user: User = Depends(require_ready_user),
+                      db: Session = Depends(get_db)):
+    await asyncio.to_thread(enforce, "voice", f"user:{user.id}")
+    credential = resolve_credential(db, user)
+    audio = await asyncio.to_thread(synthesize, body.text, credential, body.voice)
+    # The speech API reports no token counts; the record counts the request only.
+    record_usage(db, user_id=user.id, kind="speech", model=get_settings().tts_model, credential_source=credential.source)
     return Response(audio, media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
 
 
@@ -166,20 +250,27 @@ async def voice_speak(body: SpeakRequest):
 class RunRequest(BaseModel):
     action: str = "run"
     prompt: str = Field(..., min_length=1, max_length=MAX_PROMPT_CHARS)
-    project_id: Optional[str] = Field(None, pattern=r"^[a-f0-9]{12}$")
+    project_id: Optional[str] = Field(None, pattern=r"^[0-9a-fA-F-]{32,36}$")
     max_repair_rounds: Optional[int] = Field(None, ge=0, le=5)
-
-
-def _origin_allowed(origin: Optional[str]) -> bool:
-    # Browsers always send Origin; non-browser clients (CLI, tests) may omit it.
-    return origin is None or origin.rstrip("/") in settings.allowed_origins
+    via_voice: bool = False
 
 
 @app.websocket("/ws")
 async def run_socket(websocket: WebSocket):
-    if not _origin_allowed(websocket.headers.get("origin")):
+    origin = websocket.headers.get("origin")
+    if origin and origin.rstrip("/") not in get_app_settings().allowed_origins:
         await websocket.close(code=1008)
         return
+
+    def authenticate() -> Optional[User]:
+        with session_scope() as db:
+            ctx = load_session(db, websocket.cookies.get(SESSION_COOKIE))
+            if ctx is None:
+                return None
+            db.expunge(ctx.user)
+            return ctx.user
+
+    user = await asyncio.to_thread(authenticate)
     await websocket.accept()
 
     async def send(event: dict) -> bool:
@@ -189,14 +280,45 @@ async def run_socket(websocket: WebSocket):
         except Exception:
             return False
 
+    async def fail(code: str, message: str) -> None:
+        await send({"type": "error", "ts": now_ms(), "code": code, "message": message, "retryable": False})
+        await websocket.close()
+
+    if user is None:
+        await fail("unauthenticated", "Please sign in.")
+        return
     try:
         request = RunRequest.model_validate(await websocket.receive_json())
     except (ValidationError, ValueError):
-        await send({"type": "error", "ts": now_ms(), "code": "invalid_request",
-                    "message": "Invalid request. Provide a prompt of 1–6000 characters.", "retryable": False})
-        await websocket.close()
+        await fail("invalid_request", "Invalid request. Provide a prompt of 1–6000 characters.")
         return
     except WebSocketDisconnect:
+        return
+
+    def reserve():
+        enforce("run", f"user:{user.id}")
+        with session_scope() as db:
+            fresh = db.get(User, user.id)
+            if fresh is None or not fresh.is_active:
+                raise ChefError("unauthenticated", "Please sign in.")
+            assert_ready(fresh)
+            slots.acquire()
+            try:
+                return prepare_run(db, fresh, request.prompt, request.project_id, request.via_voice)
+            except BaseException:
+                slots.release()
+                raise
+
+    try:
+        prep = await asyncio.to_thread(reserve)
+    except ChefError as exc:
+        await send({"type": "error", "ts": now_ms(), **exc.to_dict()})
+        await websocket.close()
+        return
+    except Exception as exc:
+        log.exception("Could not start run")
+        await send({"type": "error", "ts": now_ms(), **to_chef_error(exc).to_dict()})
+        await websocket.close()
         return
 
     loop = asyncio.get_running_loop()
@@ -208,13 +330,9 @@ async def run_socket(websocket: WebSocket):
 
     def execute() -> None:
         try:
-            run_chef(request.prompt, project_id=request.project_id, on_event=sink,
-                     cancel_event=cancel, max_repair_rounds=request.max_repair_rounds)
-        except ChefError as exc:  # raised before the run started (busy, not found, …)
-            sink({"type": "error", "ts": now_ms(), **exc.to_dict()})
-        except Exception as exc:  # pragma: no cover - defensive
-            log.exception("Run crashed")
-            sink({"type": "error", "ts": now_ms(), **to_chef_error(exc).to_dict()})
+            execute_run(prep, sink, cancel_event=cancel, max_repair_rounds=request.max_repair_rounds)
+        finally:
+            slots.release()
 
     async def listen_for_cancel() -> None:
         try:
@@ -243,7 +361,7 @@ async def run_socket(websocket: WebSocket):
             if not await send(event):
                 cancel.set()
     finally:
-        # If the client went away mid-run, the worker stops at its next checkpoint.
+        # If the client went away mid-run, the worker stops at its next checkpoint and still persists.
         if not worker.done():
             cancel.set()
         listener.cancel()
@@ -253,5 +371,22 @@ async def run_socket(websocket: WebSocket):
             pass
 
 
+# ── Frontend (production build) ──────────────────────────────────────────────
+if get_app_settings().serve_frontend and FRONTEND_DIST.is_dir():
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def spa(full_path: str):
+        if full_path.startswith(("api/", "ws")):
+            raise ChefError("not_found", "Not found.")
+        candidate = (FRONTEND_DIST / full_path).resolve()
+        if full_path and candidate.is_file() and candidate.is_relative_to(FRONTEND_DIST.resolve()):
+            return FileResponse(candidate)
+        return FileResponse(FRONTEND_DIST / "index.html", headers={"Cache-Control": "no-cache"})
+else:
+    @app.get("/", include_in_schema=False)
+    async def root():
+        return {"service": "Chef", "version": "3.0.0", "status": "running"}
+
+
 if __name__ == "__main__":
-    uvicorn.run("server:app", host="127.0.0.1", port=8000, reload=False)
+    uvicorn.run("server:app", host=os.getenv("CHEF_HOST", "127.0.0.1"), port=int(os.getenv("CHEF_PORT", "8000")),
+                reload=False, proxy_headers=True)
