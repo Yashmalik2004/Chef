@@ -22,15 +22,20 @@ def test_paths_normalised():
 
 
 def test_workspace_isolation():
-    a, b = Workspace.create(), Workspace.create()
+    import uuid
+    owner = uuid.uuid4()
+    a, b = Workspace.for_project(owner, uuid.uuid4()).ensure(), Workspace.for_project(uuid.uuid4(), uuid.uuid4()).ensure()
     a.write_text("index.html", "A")
     assert b.read_text("index.html") is None
     with pytest.raises(ChefError):
-        a.write_text("../" + b.id + "/files/index.html", "pwned")
+        a.write_text("../../" + b.root.parent.name + "/" + b.root.name + "/files/index.html", "pwned")
+    with pytest.raises(ChefError):
+        Workspace("../../etc/passwd")
 
 
 def test_static_checks_find_real_problems():
-    ws = Workspace.create()
+    import uuid
+    ws = Workspace.for_project(uuid.uuid4(), uuid.uuid4())
     ws.write_text("index.html", '<script src="missing.js"></script><link href="https://cdn.x/a.css">')
     ws.write_text("app.js", "import x from './nope.js';\nconst a = ;\n")
     ws.write_text("main.py", "def f(:\n  pass\n")
