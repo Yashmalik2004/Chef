@@ -13,13 +13,13 @@ from __future__ import annotations
 import logging
 import time
 import warnings
-from functools import lru_cache
-from typing import Callable, Sequence, TypeVar
+from dataclasses import dataclass
+from typing import Callable, Literal, Sequence, TypeVar
 
 import openai
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, convert_to_messages
 from langchain_openai import ChatOpenAI
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 from tenacity import (
     RetryCallState,
     Retrying,
@@ -30,7 +30,7 @@ from tenacity import (
 
 from agent.config import get_settings
 from agent.errors import ChefError
-from agent.events import check_cancelled, emit
+from agent.events import check_cancelled, emit, run_context
 
 log = logging.getLogger("chef.llm")
 
@@ -49,17 +49,35 @@ def _is_transient(exc: BaseException) -> bool:
     return isinstance(exc, (openai.APIConnectionError, openai.APITimeoutError, openai.InternalServerError))
 
 
-@lru_cache(maxsize=1)
-def get_chat_model() -> ChatOpenAI:
+@dataclass(frozen=True)
+class Credential:
+    """The OpenAI key a run uses and where it came from ("platform" or "user").
+
+    Built only by the backend (``app.credentials.resolve_credential``) from the
+    authenticated user's role; never from request input.
+    """
+
+    api_key: SecretStr
+    source: Literal["platform", "user"]
+
+    def __repr__(self) -> str:  # never leak the key through logs or tracebacks
+        return f"Credential(source={self.source!r}, api_key=**********)"
+
+
+def platform_credential() -> Credential:
+    """The server-wide key from OPENAI_API. Callers must check the user is an admin."""
     settings = get_settings()
     if not settings.openai_configured:
-        raise ChefError(
-            "missing_api_key",
-            "OPENAI_API is not set. Add it to the project's .env file and restart the server.",
-        )
+        raise ChefError("missing_api_key", "The platform OpenAI key (OPENAI_API) is not configured on the server.")
+    return Credential(api_key=settings.openai_api_key, source="platform")
+
+
+def build_chat_model(credential: Credential) -> ChatOpenAI:
+    """A chat model bound to one credential. Created per run, never shared between users."""
+    settings = get_settings()
     kwargs: dict = {
         "model": settings.model,
-        "api_key": settings.openai_api_key,
+        "api_key": credential.api_key,
         "timeout": settings.request_timeout,
         # Retries are handled below so they are observable and use jittered backoff.
         "max_retries": 0,
@@ -69,17 +87,22 @@ def get_chat_model() -> ChatOpenAI:
     return ChatOpenAI(**kwargs)
 
 
-@lru_cache(maxsize=1)
-def get_openai_client() -> openai.OpenAI:
-    """Raw OpenAI client for audio endpoints (speech-to-text / text-to-speech)."""
+def openai_client(credential: Credential) -> openai.OpenAI:
+    """Raw OpenAI client (audio endpoints, key validation) for one credential."""
     settings = get_settings()
-    if not settings.openai_configured:
-        raise ChefError("missing_api_key", "OPENAI_API is not set. Add it to .env and restart the server.")
     return openai.OpenAI(
-        api_key=settings.openai_api_key.get_secret_value(),
+        api_key=credential.api_key.get_secret_value(),
         timeout=settings.request_timeout,
         max_retries=settings.max_retries,
     )
+
+
+def get_chat_model():
+    """The chat model bound to the current run (set by the runner in the graph config)."""
+    model = run_context("chat_model")
+    if model is None:
+        raise ChefError("internal_error", "No model credential is bound to this run.")
+    return model
 
 
 def _invoke_with_backoff(runnable, messages: Sequence[BaseMessage], agent: str):
@@ -133,6 +156,7 @@ def structured_call(
         emit(
             "llm_call",
             agent=agent,
+            model=get_settings().model,
             attempt=attempt,
             duration_ms=int((time.perf_counter() - started) * 1000),
             input_tokens=usage.get("input_tokens", 0),
