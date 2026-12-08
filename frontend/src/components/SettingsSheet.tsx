@@ -13,6 +13,8 @@ interface Props {
   update: (p: Partial<Settings>) => void;
   config: PublicConfig | null;
   onPreviewVoice: () => void;
+  /** Human-readable status of the key this account's runs use. */
+  keyStatus: { label: string; ok: boolean };
 }
 
 function Row({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
@@ -40,7 +42,7 @@ function Segmented<T extends string | number>({ value, options, onChange }: { va
   );
 }
 
-export default function SettingsSheet({ open, onClose, settings, update, config, onPreviewVoice }: Props) {
+export default function SettingsSheet({ open, onClose, settings, update, config, onPreviewVoice, keyStatus }: Props) {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
@@ -56,7 +58,7 @@ export default function SettingsSheet({ open, onClose, settings, update, config,
           <motion.aside
             role="dialog" aria-modal="true" aria-label="Settings"
             initial={{ x: '100%' }} animate={{ x: 0 }} exit={{ x: '100%' }} transition={{ type: 'spring', damping: 32, stiffness: 320 }}
-            className="glass fixed top-0 right-0 bottom-0 z-50 flex w-[min(420px,100vw)] flex-col rounded-l-3xl"
+            className="glass fixed top-0 right-0 bottom-0 z-50 flex w-[min(420px,100vw)] flex-col rounded-l-3xl pb-[env(safe-area-inset-bottom)]"
           >
             <div className="flex items-center justify-between px-6 pt-6 pb-2">
               <h2 className="text-lg font-semibold tracking-tight">Settings</h2>
@@ -98,17 +100,17 @@ export default function SettingsSheet({ open, onClose, settings, update, config,
                 </Row>
               </section>
               <section className="py-4">
-                <h3 className="text-[13px] font-medium text-ion">Server</h3>
+                <h3 className="text-[13px] font-medium text-ion">Models &amp; key</h3>
                 {config ? (
                   <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-6 gap-y-2 text-xs">
-                    <dt className="text-dim">OpenAI key</dt><dd className={config.openai_configured ? 'text-mint' : 'text-amber'}>{config.openai_configured ? 'Configured' : 'Missing. Add OPENAI_API to .env'}</dd>
+                    <dt className="text-dim">OpenAI key</dt><dd className={keyStatus.ok ? 'text-mint' : 'text-amber'}>{keyStatus.label}</dd>
                     <dt className="text-dim">Agent model</dt><dd className="font-mono text-signal">{config.model}</dd>
                     <dt className="text-dim">Speech to text</dt><dd className="font-mono text-signal">{config.stt_model}</dd>
                     <dt className="text-dim">Text to speech</dt><dd className="font-mono text-signal">{config.tts_model}</dd>
                     <dt className="text-dim">File limit</dt><dd className="text-signal">{config.max_files} per project</dd>
                   </dl>
                 ) : <p className="mt-2 text-xs text-rose">The server is not reachable.</p>}
-                <p className="mt-3 text-xs text-dim">Models are set in the server’s .env file (OPENAI_MODEL, OPENAI_STT_MODEL, OPENAI_TTS_MODEL).</p>
+                <p className="mt-3 text-xs text-dim">Models are chosen by the platform operator.</p>
               </section>
             </div>
           </motion.aside>

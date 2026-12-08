@@ -1,0 +1,22 @@
+# Local development database. Production uses deploy/docker-compose.prod.yml.
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: chef-postgres
+    environment:
+      POSTGRES_USER: chef
+      POSTGRES_PASSWORD: chef_dev_password   # development only
+      POSTGRES_DB: chef
+    ports:
+      - "127.0.0.1:5432:5432"                # bound to localhost only
+    volumes:
+      - chef_pgdata:/var/lib/postgresql/data
+      - ./deploy/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chef -d chef"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  chef_pgdata:

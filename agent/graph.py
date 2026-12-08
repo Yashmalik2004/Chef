@@ -311,20 +311,8 @@ def route_after_validator(state: ChefState) -> str:
 
 # ── Finalize ─────────────────────────────────────────────────────────────────
 def finalize_node(state: ChefState) -> dict:
-    ws = _workspace()
+    """Compose the run summary. Persistence is the caller's job (see app.runs)."""
     plan: Plan = state["plan"]
-    task_plan: TaskPlan = state["task_plan"]
-    meta = ws.meta
-    present = set(ws.list_files())
-    summaries = {**meta.file_summaries, **(state.get("file_summaries") or {})}
-    meta.name = plan.name
-    meta.description = plan.description
-    meta.techstack = plan.techstack
-    meta.plan = plan.model_dump()
-    meta.integration_contract = task_plan.integration_contract
-    meta.file_summaries = {p: s for p, s in summaries.items() if p in present}
-    ws.save()
-
     errors = [i for i in state.get("issues") or [] if i.severity == "error"]
     written = state.get("written_files") or []
     rounds = state.get("repair_round", 0)

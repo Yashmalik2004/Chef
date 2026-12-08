@@ -10,7 +10,7 @@ import logging
 
 from agent.config import get_settings
 from agent.errors import ChefError, to_chef_error
-from agent.llm import get_openai_client
+from agent.llm import Credential, openai_client
 
 log = logging.getLogger("chef.voice")
 
@@ -35,14 +35,15 @@ def _extension(filename: str, content_type: str) -> str:
     raise ChefError("unsupported_audio", "Unsupported audio format.")
 
 
-def transcribe(audio: bytes, filename: str, content_type: str) -> str:
+def transcribe(audio: bytes, filename: str, content_type: str, credential: Credential) -> tuple[str, dict]:
+    """Returns (text, usage) where usage holds token counts when the API reports them."""
     if not audio:
         raise ChefError("empty_audio", "No audio was received.")
     if len(audio) > MAX_AUDIO_BYTES:
         raise ChefError("audio_too_large", "The recording is too long. Keep it under a few minutes.")
     ext = _extension(filename or "", content_type or "")
     try:
-        result = get_openai_client().audio.transcriptions.create(
+        result = openai_client(credential).audio.transcriptions.create(
             model=get_settings().stt_model,
             file=(f"speech.{ext}", audio),
             prompt=TRANSCRIBE_PROMPT,
@@ -55,10 +56,15 @@ def transcribe(audio: bytes, filename: str, content_type: str) -> str:
     text = (getattr(result, "text", "") or "").strip()
     if not text:
         raise ChefError("no_speech", "No speech was detected in the recording.")
-    return text
+    usage = getattr(result, "usage", None)
+    tokens = {
+        "input_tokens": int(getattr(usage, "input_tokens", 0) or 0),
+        "output_tokens": int(getattr(usage, "output_tokens", 0) or 0),
+    }
+    return text, tokens
 
 
-def synthesize(text: str, voice: str | None = None) -> bytes:
+def synthesize(text: str, credential: Credential, voice: str | None = None) -> bytes:
     text = (text or "").strip()
     if not text:
         raise ChefError("empty_text", "Nothing to speak.")
@@ -67,7 +73,7 @@ def synthesize(text: str, voice: str | None = None) -> bytes:
     if chosen not in TTS_VOICES:
         chosen = settings.tts_voice
     try:
-        response = get_openai_client().audio.speech.create(
+        response = openai_client(credential).audio.speech.create(
             model=settings.tts_model,
             voice=chosen,
             input=text[:MAX_TTS_CHARS],

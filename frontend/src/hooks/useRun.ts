@@ -11,7 +11,7 @@ export function useRun(onEvent?: (e: ChefEvent) => void) {
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
 
-  const start = useCallback((prompt: string, opts: { projectId?: string; maxRepairRounds?: number } = {}) => {
+  const start = useCallback((prompt: string, opts: { projectId?: string; maxRepairRounds?: number; viaVoice?: boolean } = {}) => {
     wsRef.current?.close();
     finishedRef.current = false;
     dispatch({ type: 'connect', prompt, projectId: opts.projectId });
@@ -24,6 +24,7 @@ export function useRun(onEvent?: (e: ChefEvent) => void) {
         prompt,
         project_id: opts.projectId ?? null,
         max_repair_rounds: opts.maxRepairRounds ?? null,
+        via_voice: !!opts.viaVoice,
       }));
     };
     ws.onmessage = (msg) => {

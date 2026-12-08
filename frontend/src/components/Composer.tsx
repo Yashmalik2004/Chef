@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from 'framer-motion';
 import { ArrowUp, Keyboard, Loader2, Mic, Square, X } from 'lucide-react';
 import { useEffect, useRef, type RefObject } from 'react';
+import { isTouchDevice } from '../lib/viewport';
 import Waveform from './Waveform';
 
 export type VoiceState = 'idle' | 'requesting' | 'recording' | 'transcribing';
@@ -36,12 +37,17 @@ export default function Composer(p: Props) {
     const el = ta.current;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
+    // Never let the box take more than ~30% of a short screen (phones in landscape).
+    el.style.height = `${Math.min(el.scrollHeight, 220, Math.max(72, window.innerHeight * 0.3))}px`;
   }, [p.draft]);
 
   const send = () => {
     const text = p.draft.trim();
-    if (text && !p.running) p.onSubmit(text);
+    if (text && !p.running) {
+      p.onSubmit(text);
+      // On phones, close the keyboard so the agents' progress is visible.
+      if (isTouchDevice()) ta.current?.blur();
+    }
   };
 
   return (
@@ -100,7 +106,9 @@ export default function Composer(p: Props) {
             <textarea
               id="composer"
               ref={ta}
-              autoFocus={p.autoFocus}
+              // Never pop the keyboard up on page load on phones; it would cover the screen.
+              autoFocus={p.autoFocus && !isTouchDevice()}
+              enterKeyHint="send"
               value={p.draft}
               onChange={(e) => p.onDraft(e.target.value)}
               onKeyDown={(e) => {
@@ -109,19 +117,19 @@ export default function Composer(p: Props) {
               placeholder={p.placeholder}
               rows={2}
               maxLength={6000}
-              className="block w-full resize-none bg-transparent px-5 pt-4 pb-1 text-[15px] leading-relaxed text-signal placeholder:text-dim focus:outline-none focus-visible:outline-none"
+              className="block w-full resize-none bg-transparent px-5 pt-4 pb-1 short:pt-2.5 text-[15px] leading-relaxed text-signal placeholder:text-dim focus:outline-none focus-visible:outline-none"
             />
-            <div className="flex items-center gap-2 px-3 pb-3 sm:px-4">
+            <div className="flex items-center gap-2 px-3 pb-3 short:pb-2 sm:px-4">
               <MicButton onClick={p.onMicStart} disabled={p.running} />
               <ModeSwitch mode={p.mode} onMode={p.onMode} />
-              <span className="ml-auto hidden text-xs text-dim md:inline">Enter to send, Shift+Enter for a new line</span>
+              <span className="ml-auto hidden text-xs text-dim md:inline touch:hidden">Enter to send, Shift+Enter for a new line</span>
               {p.running ? (
-                <button type="button" onClick={p.onCancelRun} disabled={p.stopping} className="btn-ghost ml-auto flex h-10 items-center gap-2 rounded-full px-4 text-sm md:ml-3">
+                <button type="button" onClick={p.onCancelRun} disabled={p.stopping} className="btn-ghost ml-auto flex h-10 items-center gap-2 rounded-full px-4 text-sm md:ml-3 touch:ml-auto">
                   {p.stopping ? <><Loader2 size={13} className="animate-spin" /> Stopping…</> : <><Square size={12} fill="currentColor" /> Stop run</>}
                 </button>
               ) : (
                 <button type="button" onClick={send} disabled={!p.draft.trim()} aria-label="Send request"
-                  className="btn-primary ml-auto flex h-10 w-10 items-center justify-center rounded-full md:ml-3">
+                  className="btn-primary ml-auto flex h-10 w-10 items-center justify-center rounded-full md:ml-3 touch:ml-auto">
                   <ArrowUp size={18} strokeWidth={2.5} />
                 </button>
               )}

@@ -1,0 +1,11 @@
+.git
+.venv
+.env
+**/.env
+**/node_modules
+frontend/dist
+workspaces
+generated_project
+**/__pycache__
+.pytest_cache
+*.log

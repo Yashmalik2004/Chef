@@ -1,5 +1,6 @@
-import { FolderGit2, Plus, Settings2, Trash2 } from 'lucide-react';
+import { FolderGit2, KeyRound, LayoutDashboard, LogOut, Plus, Settings2, Trash2, UserRound } from 'lucide-react';
 import { useId } from 'react';
+import { Link } from 'react-router-dom';
 import { STATUS_META, timeAgo } from '../lib/format';
 import type { ProjectCard } from '../lib/types';
 
@@ -13,6 +14,7 @@ interface Props {
   onSettings: () => void;
   serverOnline: boolean | null;
   openaiReady: boolean;
+  account?: { name: string; email: string; isAdmin: boolean; onLogout: () => void };
 }
 
 export function ChefMark({ size = 30 }: { size?: number }) {
@@ -50,7 +52,7 @@ export default function Rail(p: Props) {
 
       <div className="mt-6 flex items-center justify-between px-5">
         <h2 className="text-[13px] font-medium text-haze">Your projects</h2>
-        <span className="text-xs text-dim">{p.projects.length}</span>
+        <Link to="/projects" className="text-xs text-dim hover:text-signal">View all ({p.projects.length})</Link>
       </div>
 
       <div className="mt-2 min-h-0 flex-1 overflow-y-auto px-3 pb-3">
@@ -82,7 +84,7 @@ export default function Rail(p: Props) {
                 </button>
                 <button
                   onClick={() => p.onDelete(proj)}
-                  className="absolute top-2.5 right-2 rounded-md p-1 text-dim opacity-0 transition-opacity group-hover:opacity-100 hover:text-rose focus-visible:opacity-100"
+                  className="absolute top-2.5 right-2 rounded-md p-1 text-dim opacity-0 transition-opacity group-hover:opacity-100 touch:opacity-100 hover:text-rose focus-visible:opacity-100"
                   aria-label={`Delete ${proj.name}`}
                 >
                   <Trash2 size={14} />
@@ -94,6 +96,17 @@ export default function Rail(p: Props) {
       </div>
 
       <div className="border-t border-line px-4 py-3">
+        {p.account && (
+          <div className="mb-1 space-y-0.5">
+            {p.account.isAdmin && (
+              <Link to="/admin" className="flex items-center gap-3 rounded-xl px-2 py-2 text-sm text-haze hover:bg-white/[0.03] hover:text-signal"><LayoutDashboard size={17} /> Admin dashboard</Link>
+            )}
+            <Link to="/profile" className="flex items-center gap-3 rounded-xl px-2 py-2 text-sm text-haze hover:bg-white/[0.03] hover:text-signal"><UserRound size={17} /> Account</Link>
+            {!p.account.isAdmin && (
+              <Link to="/settings/api-key" className="flex items-center gap-3 rounded-xl px-2 py-2 text-sm text-haze hover:bg-white/[0.03] hover:text-signal"><KeyRound size={17} /> API key</Link>
+            )}
+          </div>
+        )}
         <button onClick={p.onSettings} className="flex w-full items-center gap-3 rounded-xl px-2 py-2 text-sm text-haze hover:bg-white/[0.03] hover:text-signal">
           <Settings2 size={17} /> Settings
           <span className="ml-auto flex items-center gap-1.5 text-xs">
@@ -101,6 +114,15 @@ export default function Rail(p: Props) {
             {p.serverOnline === false ? 'Offline' : p.openaiReady ? 'Online' : 'No API key'}
           </span>
         </button>
+        {p.account && (
+          <div className="mt-2 flex items-center gap-2 border-t border-line px-2 pt-3">
+            <div className="min-w-0 flex-1 leading-tight">
+              <p className="truncate text-sm font-medium text-signal">{p.account.name}</p>
+              <p className="truncate text-xs text-dim">{p.account.isAdmin ? 'Administrator' : p.account.email}</p>
+            </div>
+            <button onClick={p.account.onLogout} className="rounded-lg p-2 text-haze hover:bg-white/[0.04] hover:text-signal" aria-label="Sign out" title="Sign out"><LogOut size={16} /></button>
+          </div>
+        )}
       </div>
     </nav>
   );

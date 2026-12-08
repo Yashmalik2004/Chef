@@ -6,10 +6,10 @@
 
 import argparse
 import logging
+import os
 import sys
 
 from agent.errors import ChefError
-from agent.runner import run_chef
 
 COLORS = {"planner": "\033[96m", "architect": "\033[95m", "coder": "\033[92m", "validator": "\033[93m"}
 RESET = "\033[0m"
@@ -42,17 +42,35 @@ def print_event(event: dict) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Chef — multi-agent AI software engineer")
+    parser = argparse.ArgumentParser(description="Chef — multi-agent AI software engineer (runs as a registered account)")
     parser.add_argument("prompt", nargs="?", help="What to build (prompted for if omitted)")
-    parser.add_argument("--project", "-p", help="Existing project id for a follow-up change")
+    parser.add_argument("--email", "-e", default=os.getenv("CHEF_CLI_EMAIL"),
+                        help="Account to run as (its role decides the API key). Env: CHEF_CLI_EMAIL")
+    parser.add_argument("--project", "-p", help="Existing project id (owned by that account) for a follow-up change")
     parser.add_argument("--repair-rounds", "-r", type=int, default=None, help="Max validation repair rounds")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING)
+    if not args.email:
+        print("error: pass --email (or set CHEF_CLI_EMAIL) for the account to run as.", file=sys.stderr)
+        sys.exit(2)
+
+    from sqlalchemy import select
+
+    from app.db import session_scope
+    from app.deps import assert_ready
+    from app.models import User
+    from app.runs import execute_run, prepare_run
 
     try:
         prompt = args.prompt or input("What should Chef build? ")
-        run = run_chef(prompt, project_id=args.project, on_event=print_event,
-                       max_repair_rounds=args.repair_rounds)
+        with session_scope() as db:
+            user = db.scalar(select(User).where(User.email == args.email.strip().lower()))
+            if user is None or not user.is_active:
+                raise ChefError("unauthenticated", "No active account with that email.")
+            assert_ready(user)
+            prep = prepare_run(db, user, prompt, args.project)
+        print(f"project {prep.project_id}")
+        run = execute_run(prep, print_event, max_repair_rounds=args.repair_rounds)
     except KeyboardInterrupt:
         print("\nCancelled.")
         sys.exit(130)
@@ -60,7 +78,7 @@ def main() -> None:
         print(f"error [{e.code}]: {e.message}", file=sys.stderr)
         sys.exit(1)
 
-    if run["status"] in ("completed", "completed_with_issues"):
+    if run.get("status") in ("completed", "completed_with_issues"):
         print(f"\n{run['summary']}  ({run['elapsed_s']}s)")
     else:
         sys.exit(1)

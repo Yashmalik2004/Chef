@@ -5,14 +5,20 @@ description = "Chef AI 2.0 - a multi-agent AI software engineer built on LangGra
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "alembic>=1.14",
+    "argon2-cffi>=23.1",
+    "cryptography>=43",
+    "email-validator>=2.2",
     "fastapi>=0.115.0",
     "langchain-core>=0.3.72,<0.4",
     "langchain-openai>=0.3.28,<0.4",
     "langgraph>=0.6.3,<0.7",
     "openai>=1.99.0",
+    "psycopg[binary]>=3.2",
     "pydantic>=2.11.7",
     "python-dotenv>=1.1.1",
     "python-multipart>=0.0.9",
+    "sqlalchemy>=2.0.36",
     "tenacity>=9.0.0",
     "uvicorn[standard]>=0.32.0",
 ]

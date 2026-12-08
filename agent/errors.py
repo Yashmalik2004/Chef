@@ -47,7 +47,8 @@ def to_chef_error(exc: BaseException) -> ChefError:
     if isinstance(exc, ChefError):
         return exc
     if isinstance(exc, openai.AuthenticationError):
-        return ChefError("auth_failed", "OpenAI rejected the API key. Check OPENAI_API in .env.")
+        # Shown to end users: never name server settings or files here.
+        return ChefError("auth_failed", "OpenAI rejected the API key. If you use your own key, update it in Settings.")
     if isinstance(exc, openai.PermissionDeniedError):
         return ChefError("permission_denied", "The OpenAI key does not have access to the configured model.")
     if isinstance(exc, openai.NotFoundError):
