@@ -1,0 +1,51 @@
+# Production-style stack (reference only; Chef has not been deployed).
+# Usage:  docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.prod up -d --build
+# Put TLS termination (Caddy, nginx, a cloud load balancer) in front of port 8000.
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: chef
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: chef
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chef -d chef"]
+      interval: 5s
+      retries: 20
+    # No published port: the database is reachable only from the app container.
+
+  app:
+    build: { context: .., dockerfile: Dockerfile }
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      CHEF_ENV: production
+      CHEF_PUBLIC_URL: ${CHEF_PUBLIC_URL:?set CHEF_PUBLIC_URL}
+      DATABASE_URL: postgresql+psycopg://chef:${POSTGRES_PASSWORD}@db:5432/chef
+      CHEF_ENCRYPTION_KEY: ${CHEF_ENCRYPTION_KEY:?set CHEF_ENCRYPTION_KEY}
+      OPENAI_API: ${OPENAI_API:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1}
+      CHEF_MODEL_PRICING: ${CHEF_MODEL_PRICING:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      CHEF_REQUIRE_EMAIL_VERIFICATION: ${CHEF_REQUIRE_EMAIL_VERIFICATION:-false}
+      # First boot only; remove both after the admin has signed in and changed the password.
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_INITIAL_PASSWORD: ${ADMIN_INITIAL_PASSWORD:-}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+      CHEF_SINGLE_INSTANCE: "true"
+    volumes:
+      - workspaces:/data/workspaces
+    ports:
+      - "127.0.0.1:8000:8000"
+
+volumes:
+  pgdata: {}
+  workspaces: {}
