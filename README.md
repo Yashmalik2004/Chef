@@ -1,156 +1,143 @@
-# 🛠️ Chef
+# Chef AI 2.0
 
-**CHEF** is an AI-powered coding assistant built with [LangGraph](https://github.com/langchain-ai/langgraph).  
-It works like a multi-agent development team that can take a natural language request and transform it into a complete, working project — file by file — using real developer workflows.
+**Chef** is a multi-agent AI software engineer. Describe the software you want, by typing or by
+voice, and four collaborating agents plan it, design its integration contract, write every file,
+check the result, and repair what fails. Afterwards you can keep refining the same project with
+follow-up requests.
 
----
-
-## 🏗️ Architecture
-
-- **Planner Agent** – Analyzes your request and generates a detailed project plan.
-- **Architect Agent** – Breaks down the plan into specific engineering tasks with explicit context for each file.
-- **Coder Agent** – Implements each task, writes directly into files, and uses available tools like a real developer.
-
-<div style="text-align: center;">
-    <img src="chef-flow.png" alt="Coder Agent Architecture" width="90%"/>
-</div>
+Built with **LangGraph**, **OpenAI**, **FastAPI**, **React 19** and **React Three Fiber**.
 
 ---
 
-## 🚀 Getting Started
+## How it works
 
-Follow the steps below to run CHEF locally on Windows. The commands should be
-run from the repository root:
-
-```text
-C:\Users\<your-user>\Desktop\projects\Chef
+```mermaid
+graph LR
+  START([request]) --> planner
+  planner --> architect
+  architect --> coder
+  coder -. next task .-> coder
+  coder -. queue empty .-> validator
+  validator -. blocking issues, rounds left .-> coder
+  validator -. passed / out of rounds .-> finalize
+  finalize --> END([project + run record])
 ```
 
-### Prerequisites
+| Agent | Responsibility | Output (strict JSON schema) |
+|---|---|---|
+| **Planner** | Turns the request into the smallest complete project. For follow-ups it plans only the delta. | `Plan`: files, features, `changed_files`, run instructions, assumptions |
+| **Architect** | Writes the **integration contract** (exports, signatures, routes, DOM ids) and orders one task per file with explicit dependencies | `TaskPlan` |
+| **Coder** | Writes one complete file per graph step, given the plan, the contract, the interfaces of the files already written, and the full source of its dependencies | `CodeArtifact`: content + public-interface summary |
+| **Validator** | Runs deterministic static checks first (syntax via `ast`, JSON and `node --check`, missing files, broken HTML, JS, CSS and Python references). If those pass, it does an LLM code review against the contract and the request. Blocking issues become **repair tasks** that go back to the Coder | `ReviewReport` |
 
-Install the following software before setting up the project:
+Every structured output is checked semantically (safe paths, no duplicates, every changed file
+has a task, dependencies exist). If a check fails, the agent is re-prompted with the specific
+problems.
 
-- **Python 3.11 or newer**
-- **uv**, the Python package and environment manager. See the
-  [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/).
-- **Node.js and npm**, required by the React frontend
-- A **Groq account and API key**. Create a key at
-  [console.groq.com/keys](https://console.groq.com/keys).
+### Real-time events
 
-You can check that the tools are installed by running:
+Nodes publish events through LangGraph's custom stream (`get_stream_writer`). The runner consumes
+`graph.stream(stream_mode=["custom", "updates"])` and the server forwards those events over a
+WebSocket: `agent_started`, `plan_ready`, `tasks_ready`, `task_started` / `task_completed`,
+`validation_report`, `repair_scheduled`, `handoff`, `llm_call` (with real token usage),
+`llm_retry`, `run_completed` and `error`. The agent network, the timeline, the task board and the
+progress bar are all driven by these events, never by timers.
+
+### Project workspaces
+
+Each project lives in its own folder, `workspaces/<id>/files/`, with a `project.json` that stores
+the plan, the integration contract, file interfaces and the full run history. Reopening a project
+and sending a follow-up runs the same pipeline in *modify* mode, with that context loaded.
+
+---
+
+## Setup (Windows, PowerShell)
+
+Prerequisites: Python 3.11+, [uv](https://docs.astral.sh/uv/), Node.js 20+, and an OpenAI API key.
 
 ```powershell
-python --version
-uv --version
-node --version
-npm --version
-```
+cd C:\path\to\Chef
 
-### 1. Open the project directory
+# 1. Backend dependencies
+uv sync
 
-Open PowerShell and change to the CHEF repository root:
+# 2. Configure OpenAI: copy .env.example to .env (if you don't have one) and set:
+#    OPENAI_API=sk-...           (OPENAI_API_KEY is also accepted)
+#    OPENAI_MODEL=gpt-4.1        (optional; this is the default)
 
-```powershell
-cd C:\Users\<your-user>\Desktop\projects\Chef
-```
-
-The root directory contains `pyproject.toml`, `server.py`, and the `frontend`
-directory.
-
-### 2. Configure the Groq API key
-
-Create a file named `.env` in the project root, next to `pyproject.toml`:
-
-```env
-GROQ_API_KEY=your_groq_api_key
-```
-
-Do not commit `.env` or share your API key. If a key is accidentally exposed,
-revoke it in the Groq console and create a replacement.
-
-### 3. Set up the Python backend
-
-From the project root, create the virtual environment:
-
-```powershell
-uv venv
-```
-
-Install the backend dependencies:
-
-```powershell
-uv pip install --python .venv\Scripts\python.exe -e .
-```
-
-The backend is a FastAPI application served by Uvicorn. It exposes the
-WebSocket endpoint used by the frontend at `/ws`.
-
-### 4. Set up the React frontend
-
-Open a second PowerShell terminal and move to the frontend directory:
-
-```powershell
-cd C:\Users\<your-user>\Desktop\projects\Chef\frontend
-```
-
-Install the frontend dependencies:
-
-```powershell
+# 3. Frontend dependencies
+cd frontend
 npm install
 ```
 
-### 5. Start the backend
+### Run
 
-In the first terminal, from the project root, run:
+Terminal 1, backend:
 
 ```powershell
-cd C:\Users\<your-user>\Desktop\projects\Chef
-.\.venv\Scripts\python.exe -m uvicorn server:app --host 0.0.0.0 --port 8000 --reload
+cd C:\path\to\Chef
+.\.venv\Scripts\python.exe -m uvicorn server:app --host 127.0.0.1 --port 8000
 ```
 
-Keep this terminal open. The backend is available at
-<http://localhost:8000>.
-
-You can verify it is running by opening <http://localhost:8000> or by running:
+Terminal 2, frontend:
 
 ```powershell
-Invoke-WebRequest http://localhost:8000/
-```
-
-### 6. Start the frontend
-
-In the second terminal, from the `frontend` directory, run:
-
-```powershell
+cd C:\path\to\Chef\frontend
 npm run dev
 ```
 
-Keep this terminal open as well. Open the URL printed by Vite, normally
-<http://localhost:5173>.
+Open <http://localhost:5173>. Voice input needs microphone permission. Browsers allow it on
+`localhost`.
 
-Both the backend and frontend must remain running while using the application.
-Enter a prompt in the frontend to ask CHEF to generate a project.
+### CLI
 
-### Stopping the application
-
-Press `Ctrl+C` in each terminal to stop the backend and frontend processes.
-
-### Troubleshooting
-
-- **WebSocket connection failed:** Confirm that the backend terminal is
-  running and that port `8000` is available.
-- **`GROQ_API_KEY` errors:** Confirm that `.env` is in the repository root and
-  that the variable name is exactly `GROQ_API_KEY`.
-- **`npm` is not recognized:** Install Node.js, reopen PowerShell, and run
-  `npm install` again from `frontend`.
-- **Port already in use:** Stop the process using port `8000` or `5173`, then
-  restart the corresponding server.
-- **Missing Python packages:** Run the backend dependency installation command
-  again from the repository root.
-
-### 🧪 Example Prompts
-- Create a to-do list application using html, css, and javascript.
-- Create a simple calculator web application.
-- Create a simple blog API in FastAPI with a SQLite database.
+```powershell
+.\.venv\Scripts\python.exe main.py "Build a todo app in HTML, CSS and JS"
+.\.venv\Scripts\python.exe main.py --project <id> "Add dark mode"
+```
 
 ---
+
+## Configuration
+
+All settings come from `.env` (see `.env.example`):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OPENAI_API` | (required) | API key, server-side only |
+| `OPENAI_MODEL` | `gpt-4.1` | Model for all four agents |
+| `OPENAI_STT_MODEL` | `gpt-4o-mini-transcribe` | Speech to text |
+| `OPENAI_TTS_MODEL` / `OPENAI_TTS_VOICE` | `gpt-4o-mini-tts` / `alloy` | Spoken replies |
+| `OPENAI_MAX_RETRIES` | `4` | Retries with exponential backoff and jitter for 429, 5xx and network errors |
+| `CHEF_MAX_REPAIR_ROUNDS` | `2` | Validator → Coder repair loops |
+| `CHEF_MAX_FILES` | `25` | Max files per project |
+| `CHEF_WORKSPACES_DIR` | `./workspaces` | Where projects are stored |
+
+## Tests
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q          # offline: scripted fake LLM, no API calls
+.\.venv\Scripts\python.exe scripts\verify_openai.py   # live: real OpenAI, all agents + voice round trip
+cd frontend; npm run build                       # type-check + production build
+```
+
+## Security notes
+
+* The OpenAI key never leaves the server. `/api/config` only reports whether a key is configured.
+* Generated code is **never executed**. Validation only parses it. `node --check` runs without a
+  shell, reads its input from stdin and has a timeout.
+* Every file path is normalised and confined to its project folder.
+* Errors sent to clients are sanitised codes and messages. Tracebacks stay in the server log.
+* The WebSocket rejects unknown browser origins. "Open folder" only works for requests from
+  localhost.
+
+## Project layout
+
+```
+agent/        config, llm (OpenAI + retries), prompts, states, graph, checks, workspace, runner, voice, events
+server.py     FastAPI: WebSocket run stream, projects, files, voice
+main.py       CLI
+tests/        pytest suite (offline)
+scripts/      verify_openai.py (live check)
+frontend/     React + Vite + Tailwind 4 + React Three Fiber
+```
