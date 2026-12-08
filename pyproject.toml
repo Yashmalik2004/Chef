@@ -1,20 +1,27 @@
 [project]
-name = "Chef"
-version = "0.1.0"
-description = "Add your description here"
+name = "chef"
+version = "2.0.0"
+description = "Chef AI 2.0 - a multi-agent AI software engineer built on LangGraph and OpenAI"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "groq>=0.31.0",
-    "langchain>=0.3.27",
-    "langchain-core>=0.3.72",
-    "langchain-groq>=0.3.7",
-    "langgraph>=0.6.3",
-    "pip>=25.2",
+    "fastapi>=0.115.0",
+    "langchain-core>=0.3.72,<0.4",
+    "langchain-openai>=0.3.28,<0.4",
+    "langgraph>=0.6.3,<0.7",
+    "openai>=1.99.0",
     "pydantic>=2.11.7",
     "python-dotenv>=1.1.1",
-    "fastapi>=0.115.0",
-    "uvicorn[standard]>=0.32.0",
-    "websockets>=13.0",
     "python-multipart>=0.0.9",
+    "tenacity>=9.0.0",
+    "uvicorn[standard]>=0.32.0",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "httpx>=0.28.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

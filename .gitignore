@@ -22,3 +22,6 @@ wheels/
 
 # System files
 .DS_Store
+# Chef generated workspaces
+workspaces/
+generated_project/

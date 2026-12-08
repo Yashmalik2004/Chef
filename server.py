@@ -1,304 +1,257 @@
-"""
-CHEF AI — FastAPI WebSocket Server
-Wraps the existing LangGraph agent pipeline and streams real-time events.
+"""Chef AI 2.0 — FastAPI server.
+
+* ``WS  /ws``                       run the agent workflow and stream real execution events
+* ``GET /api/config``               public (non-secret) runtime configuration
+* ``GET /api/projects``             project history
+* ``GET /api/projects/{id}``        project detail (plan, runs, files)
+* ``GET /api/projects/{id}/file``   file content
+* ``GET /api/projects/{id}/download`` ZIP of the project
+* ``POST /api/projects/{id}/reveal``  open the folder in the OS file manager (localhost only)
+* ``DELETE /api/projects/{id}``
+* ``POST /api/voice/transcribe``    speech → text
+* ``POST /api/voice/speak``         text → speech (mp3)
 """
 
+from __future__ import annotations
+
 import asyncio
-import io
-import json
+import logging
 import os
+import subprocess
 import sys
 import threading
-import time
-import traceback
-import zipfile
-from contextlib import redirect_stdout
-from pathlib import Path
 from typing import Optional
 
 import uvicorn
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field, ValidationError
 
-import os
+from agent.config import get_settings
+from agent.errors import ChefError, to_chef_error
+from agent.events import now_ms
+from agent.runner import MAX_PROMPT_CHARS, run_chef
+from agent.voice import MAX_AUDIO_BYTES, MAX_TTS_CHARS, synthesize, transcribe
+from agent.workspace import Workspace
 
-# ── App setup ────────────────────────────────────────────────────────────────
-app = FastAPI(title="CHEF AI Server", version="1.0.0")
+logging.basicConfig(level=os.getenv("CHEF_LOG_LEVEL", "INFO"),
+                    format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+for noisy in ("httpx", "openai", "httpcore"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
+log = logging.getLogger("chef.server")
 
-# Allow FRONTEND_URL env var (set on Render), fallback to localhost for dev
-_allowed_origins = [
-    "http://localhost:5173",
-    "http://localhost:3000",
-]
-_frontend_url = os.getenv("FRONTEND_URL")
-if _frontend_url:
-    _allowed_origins.append(_frontend_url)
-
+settings = get_settings()
+app = FastAPI(title="Chef AI", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_allowed_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=settings.allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Content-Type"],
 )
 
-PROJECT_ROOT = Path.cwd() / "generated_project"
-
-# ── Helpers ───────────────────────────────────────────────────────────────────
-
-def get_agent_from_line(line: str) -> Optional[str]:
-    """Detect which agent produced a log line."""
-    line_lower = line.lower()
-    if "planner" in line_lower:
-        return "Planner"
-    if "architect" in line_lower:
-        return "Architect"
-    if "coder" in line_lower or "wrote:" in line_lower or "write_file" in line_lower:
-        return "Coder"
-    return None
+STATUS_BY_CODE = {
+    "not_found": 404, "invalid_project": 400, "invalid_path": 400, "busy": 409,
+    "missing_api_key": 503, "auth_failed": 502, "rate_limited": 429, "quota_exceeded": 429,
+    "audio_too_large": 413, "unsupported_audio": 415, "empty_audio": 400, "no_speech": 422,
+    "empty_text": 400, "forbidden": 403,
+}
 
 
-def estimate_progress(logs: list[str]) -> tuple[str, int]:
-    """Estimate phase and progress % from collected log lines."""
-    text = " ".join(logs).lower()
-
-    has_planner = any("planner" in l.lower() for l in logs)
-    has_architect = any("architect" in l.lower() for l in logs)
-    has_coder = any("coder" in l.lower() or "wrote:" in l.lower() for l in logs)
-
-    if has_coder:
-        # Count files written for finer granularity
-        files_written = sum(1 for l in logs if "wrote:" in l.lower())
-        pct = min(60 + files_written * 3, 95)
-        return "Coding", pct
-    if has_architect:
-        return "Architecting", 32
-    if has_planner:
-        return "Planning", 15
-    return "Initializing", 5
+@app.exception_handler(ChefError)
+async def chef_error_handler(_: Request, exc: ChefError):
+    return JSONResponse({"error": exc.to_dict()}, status_code=STATUS_BY_CODE.get(exc.code, 500))
 
 
-class StreamingCapture(io.TextIOWrapper):
-    """Captures stdout writes and forwards them to an async queue."""
-
-    def __init__(self, queue: asyncio.Queue, loop: asyncio.AbstractEventLoop):
-        # Use a raw BytesIO as the underlying buffer
-        super().__init__(io.BytesIO(), encoding="utf-8", newline="")
-        self._queue = queue
-        self._loop = loop
-
-    def write(self, s: str) -> int:
-        if s and s.strip():
-            asyncio.run_coroutine_threadsafe(self._queue.put(s), self._loop)
-        return len(s)
-
-    def flush(self):
-        pass
+@app.exception_handler(Exception)
+async def unhandled_error_handler(_: Request, exc: Exception):
+    log.exception("Unhandled error")
+    return JSONResponse({"error": to_chef_error(exc).to_dict()}, status_code=500)
 
 
-# ── WebSocket endpoint ────────────────────────────────────────────────────────
-
-@app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
-    await websocket.accept()
-
-    async def send(payload: dict):
-        try:
-            await websocket.send_text(json.dumps(payload))
-        except Exception:
-            pass
-
-    try:
-        # Wait for the user's prompt
-        raw = await websocket.receive_text()
-        data = json.loads(raw)
-        user_prompt: str = data.get("prompt", "").strip()
-
-        if not user_prompt:
-            await send({"type": "error", "message": "Empty prompt received."})
-            return
-
-        await send({"type": "status", "message": "Initializing agents..."})
-
-        loop = asyncio.get_event_loop()
-        log_queue: asyncio.Queue = asyncio.Queue()
-        all_logs: list[str] = []
-        start_time = time.time()
-
-        def run_agent():
-            """Run the agent pipeline on a background thread."""
-            # Import here so it runs in thread after server is started
-            from agent.graph import agent
-
-            original_stdout = sys.stdout
-            original_stderr = sys.stderr
-
-            class LineCapture:
-                def __init__(self):
-                    self.buf = ""
-
-                def write(self, s: str) -> int:
-                    if s:
-                        self.buf += s
-                        while "\n" in self.buf:
-                            line, self.buf = self.buf.split("\n", 1)
-                            line = line.strip()
-                            if line:
-                                asyncio.run_coroutine_threadsafe(
-                                    log_queue.put(("log", line)), loop
-                                )
-                    return len(s)
-
-                def flush(self):
-                    if self.buf.strip():
-                        asyncio.run_coroutine_threadsafe(
-                            log_queue.put(("log", self.buf.strip())), loop
-                        )
-                        self.buf = ""
-
-            capture = LineCapture()
-            sys.stdout = capture
-            sys.stderr = capture
-
-            try:
-                result = agent.invoke(
-                    {"user_prompt": user_prompt},
-                    {"recursion_limit": 150},
-                )
-                # Collect file list
-                files = []
-                if PROJECT_ROOT.exists():
-                    files = [
-                        str(f.relative_to(PROJECT_ROOT)).replace("\\", "/")
-                        for f in PROJECT_ROOT.glob("**/*")
-                        if f.is_file()
-                    ]
-
-                elapsed = round(time.time() - start_time, 1)
-                plan = result.get("plan")
-                project_name = plan.name if plan else "Generated Project"
-
-                asyncio.run_coroutine_threadsafe(
-                    log_queue.put(
-                        (
-                            "complete",
-                            {
-                                "project_name": project_name,
-                                "files": files,
-                                "elapsed": elapsed,
-                            },
-                        )
-                    ),
-                    loop,
-                )
-            except Exception as e:
-                tb = traceback.format_exc()
-                asyncio.run_coroutine_threadsafe(
-                    log_queue.put(("error", f"{e}\n{tb}")), loop
-                )
-            finally:
-                sys.stdout = original_stdout
-                sys.stderr = original_stderr
-
-        # Start the agent thread
-        agent_thread = threading.Thread(target=run_agent, daemon=True)
-        agent_thread.start()
-
-        # Stream events from the queue
-        while True:
-            try:
-                item = await asyncio.wait_for(log_queue.get(), timeout=0.5)
-            except asyncio.TimeoutError:
-                if not agent_thread.is_alive():
-                    # Thread finished but queue was empty — done
-                    break
-                # Send a heartbeat keep-alive
-                await send({"type": "heartbeat"})
-                continue
-
-            kind, payload = item
-
-            if kind == "log":
-                all_logs.append(payload)
-                agent = get_agent_from_line(payload)
-                phase, pct = estimate_progress(all_logs)
-
-                await send(
-                    {
-                        "type": "log",
-                        "agent": agent,
-                        "message": payload,
-                        "timestamp": int(time.time() * 1000),
-                    }
-                )
-                await send({"type": "progress", "phase": phase, "percent": pct})
-
-            elif kind == "complete":
-                await send({"type": "progress", "phase": "Completed", "percent": 100})
-                await send({"type": "complete", **payload})
-                break
-
-            elif kind == "error":
-                await send({"type": "error", "message": str(payload)})
-                break
-
-    except WebSocketDisconnect:
-        pass
-    except Exception as e:
-        try:
-            await websocket.send_text(
-                json.dumps({"type": "error", "message": str(e)})
-            )
-        except Exception:
-            pass
-
-
-# ── REST endpoints ────────────────────────────────────────────────────────────
+# ── Health & config ──────────────────────────────────────────────────────────
 @app.get("/")
 async def root():
-    return {
-        "message": "CHEF AI Backend is running"
-    }
-
-@app.get("/files")
-async def list_generated_files():
-    """List all files in generated_project/."""
-    if not PROJECT_ROOT.exists():
-        return JSONResponse({"files": []})
-    files = [
-        str(f.relative_to(PROJECT_ROOT)).replace("\\", "/")
-        for f in PROJECT_ROOT.glob("**/*")
-        if f.is_file()
-    ]
-    return JSONResponse({"files": files})
-
-
-@app.get("/download")
-async def download_project():
-    """Download generated_project/ as a ZIP archive."""
-    if not PROJECT_ROOT.exists():
-        return JSONResponse({"error": "No project generated yet."}, status_code=404)
-
-    zip_path = Path.cwd() / "generated_project.zip"
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for file in PROJECT_ROOT.glob("**/*"):
-            if file.is_file():
-                zf.write(file, file.relative_to(PROJECT_ROOT))
-
-    return FileResponse(
-        path=str(zip_path),
-        filename="generated_project.zip",
-        media_type="application/zip",
-    )
+    return {"service": "Chef AI", "version": "2.0.0", "status": "running"}
 
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "service": "CHEF AI"}
+    return {"status": "ok", "openai_configured": settings.openai_configured}
 
 
-# ── Entry point ───────────────────────────────────────────────────────────────
+@app.get("/api/config")
+async def config():
+    return settings.public_view()
+
+
+# ── Projects ─────────────────────────────────────────────────────────────────
+@app.get("/api/projects")
+async def list_projects():
+    return {"projects": [m.card() for m in Workspace.list_all()]}
+
+
+@app.get("/api/projects/{project_id}")
+async def get_project(project_id: str):
+    return Workspace.open(project_id).detail()
+
+
+@app.get("/api/projects/{project_id}/file")
+async def get_file(project_id: str, path: str = Query(..., max_length=200)):
+    ws = Workspace.open(project_id)
+    content = ws.read_text(path)
+    if content is None:
+        raise ChefError("not_found", "File not found.")
+    return {"path": path, "content": content, "summary": ws.meta.file_summaries.get(path, "")}
+
+
+@app.get("/api/projects/{project_id}/download")
+async def download_project(project_id: str):
+    ws = Workspace.open(project_id)
+    data = await asyncio.to_thread(ws.zip_bytes)
+    safe_name = "".join(c if c.isalnum() or c in "-_" else "-" for c in ws.meta.name).strip("-")[:60] or ws.id
+    return Response(data, media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{safe_name}.zip"'})
+
+
+@app.post("/api/projects/{project_id}/reveal")
+async def reveal_project(project_id: str, request: Request):
+    """Open the project folder in the local file manager. Only for requests from this machine."""
+    if not request.client or request.client.host not in ("127.0.0.1", "::1", "localhost"):
+        raise ChefError("forbidden", "Opening folders is only available when Chef runs locally.")
+    ws = Workspace.open(project_id)
+    path = str(ws.files_dir)
+    if sys.platform.startswith("win"):
+        os.startfile(path)  # type: ignore[attr-defined]  # opens Explorer; no shell involved
+    else:
+        opener = "open" if sys.platform == "darwin" else "xdg-open"
+        subprocess.Popen([opener, path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return {"opened": True, "path": path}
+
+
+@app.delete("/api/projects/{project_id}")
+async def delete_project(project_id: str):
+    ws = Workspace.open(project_id)
+    lock = ws.lock()
+    if not lock.acquire(blocking=False):
+        raise ChefError("busy", "This project has a run in progress.")
+    try:
+        await asyncio.to_thread(ws.delete)
+    finally:
+        lock.release()
+    return {"deleted": project_id}
+
+
+# ── Voice ────────────────────────────────────────────────────────────────────
+@app.post("/api/voice/transcribe")
+async def voice_transcribe(audio: UploadFile = File(...)):
+    data = await audio.read(MAX_AUDIO_BYTES + 1)
+    text = await asyncio.to_thread(transcribe, data, audio.filename or "", audio.content_type or "")
+    return {"text": text}
+
+
+class SpeakRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=MAX_TTS_CHARS * 2)
+    voice: Optional[str] = Field(None, max_length=20)
+
+
+@app.post("/api/voice/speak")
+async def voice_speak(body: SpeakRequest):
+    audio = await asyncio.to_thread(synthesize, body.text, body.voice)
+    return Response(audio, media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
+
+
+# ── Agent run (WebSocket) ────────────────────────────────────────────────────
+class RunRequest(BaseModel):
+    action: str = "run"
+    prompt: str = Field(..., min_length=1, max_length=MAX_PROMPT_CHARS)
+    project_id: Optional[str] = Field(None, pattern=r"^[a-f0-9]{12}$")
+    max_repair_rounds: Optional[int] = Field(None, ge=0, le=5)
+
+
+def _origin_allowed(origin: Optional[str]) -> bool:
+    # Browsers always send Origin; non-browser clients (CLI, tests) may omit it.
+    return origin is None or origin.rstrip("/") in settings.allowed_origins
+
+
+@app.websocket("/ws")
+async def run_socket(websocket: WebSocket):
+    if not _origin_allowed(websocket.headers.get("origin")):
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+
+    async def send(event: dict) -> bool:
+        try:
+            await websocket.send_json(event)
+            return True
+        except Exception:
+            return False
+
+    try:
+        request = RunRequest.model_validate(await websocket.receive_json())
+    except (ValidationError, ValueError):
+        await send({"type": "error", "ts": now_ms(), "code": "invalid_request",
+                    "message": "Invalid request. Provide a prompt of 1–6000 characters.", "retryable": False})
+        await websocket.close()
+        return
+    except WebSocketDisconnect:
+        return
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[dict] = asyncio.Queue()
+    cancel = threading.Event()
+
+    def sink(event: dict) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, event)
+
+    def execute() -> None:
+        try:
+            run_chef(request.prompt, project_id=request.project_id, on_event=sink,
+                     cancel_event=cancel, max_repair_rounds=request.max_repair_rounds)
+        except ChefError as exc:  # raised before the run started (busy, not found, …)
+            sink({"type": "error", "ts": now_ms(), **exc.to_dict()})
+        except Exception as exc:  # pragma: no cover - defensive
+            log.exception("Run crashed")
+            sink({"type": "error", "ts": now_ms(), **to_chef_error(exc).to_dict()})
+
+    async def listen_for_cancel() -> None:
+        try:
+            while True:
+                msg = await websocket.receive_json()
+                if isinstance(msg, dict) and msg.get("action") == "cancel":
+                    cancel.set()
+        except Exception:  # disconnect or malformed message
+            cancel.set()
+
+    worker = loop.run_in_executor(None, execute)
+    listener = asyncio.create_task(listen_for_cancel())
+    next_heartbeat = loop.time() + 10
+    try:
+        while True:
+            try:
+                event = await asyncio.wait_for(queue.get(), timeout=0.5)
+            except asyncio.TimeoutError:
+                if worker.done() and queue.empty():
+                    break
+                if loop.time() >= next_heartbeat:
+                    next_heartbeat = loop.time() + 10
+                    if not await send({"type": "heartbeat", "ts": now_ms()}):
+                        cancel.set()
+                continue
+            if not await send(event):
+                cancel.set()
+    finally:
+        # If the client went away mid-run, the worker stops at its next checkpoint.
+        if not worker.done():
+            cancel.set()
+        listener.cancel()
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+
 
 if __name__ == "__main__":
-    uvicorn.run("server:app", host="0.0.0.0", port=8000, reload=False)
+    uvicorn.run("server:app", host="127.0.0.1", port=8000, reload=False)
