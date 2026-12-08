@@ -51,6 +51,9 @@ export interface RunRecord {
   summary: string;
   error: ChefErrorInfo | null;
   tokens: Record<string, number>;
+  via_voice?: boolean;
+  credential_source?: 'platform' | 'user';
+  model?: string;
 }
 
 export interface ProjectCard {
@@ -63,6 +66,7 @@ export interface ProjectCard {
   run_count: number;
   file_count: number;
   last_status: RunStatus | null;
+  running?: boolean;
 }
 
 export interface FileEntry { path: string; size: number; summary: string }
@@ -89,9 +93,122 @@ export interface PublicConfig {
   stt_model: string;
   tts_model: string;
   tts_voice: string;
-  openai_configured: boolean;
   max_repair_rounds: number;
   max_files: number;
+  email_verification: boolean;
+  environment: string;
+  api_keys_supported: boolean;
+}
+
+// ── Accounts ────────────────────────────────────────────────────────────────
+export type Role = 'admin' | 'user';
+
+export interface User {
+  id: string;
+  full_name: string;
+  email: string;
+  role: Role;
+  is_active: boolean;
+  email_verified: boolean;
+  must_change_password: boolean;
+  created_at: string | null;
+  last_login_at: string | null;
+}
+
+export interface ApiKeyView {
+  mode: 'platform' | 'personal';
+  configured: boolean;
+  status: 'valid' | 'invalid' | 'unverified' | 'platform' | null;
+  hint: string | null;
+  last_validated_at: string | null;
+}
+
+export interface Me {
+  user: User;
+  csrf_token: string;
+  api_key: ApiKeyView;
+  email_verification: { available: boolean; required: boolean };
+  verification_email_sent?: boolean;
+}
+
+export interface MyUsage {
+  window_days: number;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost: number | null;
+  runs: Partial<Record<RunStatus, number>>;
+  projects: number;
+}
+
+// ── Admin ───────────────────────────────────────────────────────────────────
+export type Range = '7d' | '30d' | '90d' | '12m' | 'all';
+export type Granularity = 'day' | 'week' | 'month';
+
+export interface Overview {
+  total_users: number; active_accounts: number; admins: number;
+  new_today: number; new_7d: number; new_30d: number;
+  active_users_7d: number; active_users_30d: number;
+  total_projects: number; total_runs: number; runs_in_progress: number;
+  total_agent_executions: number; input_tokens: number; output_tokens: number;
+  users_with_api_key: number; generated_at: string;
+}
+
+export interface SeriesPoint { bucket: string; value: number; cumulative?: number }
+
+export interface Registrations {
+  range: Range; granularity: Granularity; start: string; end: string;
+  series: SeriesPoint[]; total: number; baseline: number;
+  growth: { previous: number; current: number; pct: number | null } | null;
+}
+
+export interface SourceUsage { input_tokens: number; output_tokens: number; records: number; estimated_cost: number | null }
+
+export interface UsageAnalytics {
+  range: Range; granularity: Granularity; start: string; end: string;
+  projects: SeriesPoint[];
+  runs: ({ bucket: string } & Record<RunStatus, number>)[];
+  run_totals: Record<RunStatus, number>;
+  avg_run_duration_s: number | null;
+  tokens: { bucket: string; platform: number; user: number }[];
+  by_source: { platform: SourceUsage; user: SourceUsage };
+  pricing_configured: boolean;
+  estimated_cost: number | null;
+}
+
+export interface AgentStat {
+  agent: AgentId; executions: number; succeeded: number; failed: number; cancelled: number;
+  avg_duration_ms: number | null; p95_duration_ms: number | null; tokens: number;
+}
+
+export interface AgentAnalytics {
+  range: Range; agents: AgentStat[];
+  failure_reasons: { code: string; count: number }[];
+  avg_repair_rounds: number | null; finished_runs: number; validation_passed_runs: number;
+}
+
+export interface AdminUserRow extends User { projects: number; runs: number; has_api_key: boolean }
+
+export interface AuditEventView {
+  id: string; type: string; severity: 'info' | 'warning' | 'critical'; created_at: string;
+  actor: string | null; target: string | null; actor_id: string | null; target_id: string | null;
+  ip: string | null; details: Record<string, unknown>;
+}
+
+export interface AdminUserDetail {
+  user: User;
+  api_key: { configured: boolean; status: string | null };
+  runs: Partial<Record<RunStatus, number>>;
+  input_tokens: number; output_tokens: number; active_sessions: number; project_count: number; locked: boolean;
+  recent_projects: { id: string; name: string; created_at: string; updated_at: string }[];
+  recent_events: AuditEventView[];
+}
+
+export interface PlatformSettings {
+  registration_open: boolean; environment: string; model: string; stt_model: string; tts_model: string;
+  platform_key_configured: boolean; encryption_configured: boolean; email_configured: boolean;
+  email_verification_required: boolean; pricing_configured: boolean;
+  max_concurrent_runs: number; max_runs_per_user: number; session_idle_minutes: number;
+  session_max_days: number; login_max_failures: number; login_lockout_minutes: number;
 }
 
 // ── Stream events (server → client) ─────────────────────────────────────────
