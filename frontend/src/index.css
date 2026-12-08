@@ -1,6 +1,19 @@
 @import url('https://fonts.googleapis.com/css2?family=Sora:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
 @import "tailwindcss";
 
+/* Responsive helpers:
+   `short:` = little vertical room: short screens (phones in landscape) or an open on-screen keyboard
+   `typing:` = an on-screen keyboard is open (class set by src/lib/viewport.ts)
+   `touch:` = no hover (phones, tablets) */
+@custom-variant short {
+  @media (max-height: 520px) { @slot; }
+  &:where(.kb-open *) { @slot; }
+}
+@custom-variant typing {
+  &:where(.kb-open *) { @slot; }
+}
+@custom-variant touch (@media (hover: none));
+
 @theme {
   --font-sans: 'Sora', ui-sans-serif, system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, monospace;
@@ -27,6 +40,32 @@
 
 html, body, #root {
   height: 100%;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+/* Keep content clear of notches and rounded corners (viewport-fit=cover in index.html). */
+#root {
+  /* The visible height, kept above the on-screen keyboard by src/lib/viewport.ts. */
+  height: var(--app-height, 100%);
+  box-sizing: border-box;
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+}
+
+/* Long words, emails and paths wrap instead of pushing the layout wider than the screen. */
+body {
+  overflow-wrap: break-word;
+}
+
+/* iOS zooms the page when a field under 16px gets focus; keep fields at 16px on touch screens. */
+@media (hover: none) and (pointer: coarse) {
+  input, textarea, select {
+    font-size: 16px !important;
+  }
 }
 
 body {
