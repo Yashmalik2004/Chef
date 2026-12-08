@@ -1,10 +1,12 @@
-"""Executes one Chef run against a workspace and streams its events.
+"""Executes one Chef workflow run and streams its events.
+
+Pure execution: the caller supplies the workspace, the project context and
+the credential, and receives a ``RunOutcome``. Persistence, ownership and
+credential selection belong to the service layer (``app.runs``).
 
 The graph is consumed with ``stream_mode=["custom", "updates"]``:
 * ``custom``  – domain events published by the nodes (agent_started, task_completed, …)
-* ``updates`` – LangGraph's own notification that a node finished, re-emitted as
-  ``node_completed``.
-Both are forwarded to ``on_event``; nothing is synthesised on a timer.
+* ``updates`` – LangGraph's notification that a node finished → ``node_completed``.
 """
 
 from __future__ import annotations
@@ -12,30 +14,50 @@ from __future__ import annotations
 import logging
 import threading
 import time
-import uuid
+from dataclasses import dataclass, field
 from typing import Callable, Literal, Optional
 
 from agent.config import get_settings
 from agent.errors import ChefError, RunCancelled, to_chef_error
 from agent.events import now_ms
-from agent.states import Plan, ProjectContext
-from agent.workspace import RunRecord, Workspace, utcnow
+from agent.llm import Credential, build_chat_model
+from agent.states import Plan, ProjectContext, ValidationIssue
+from agent.workspace import Workspace
 
 log = logging.getLogger("chef.runner")
 
 EventSink = Callable[[dict], None]
 MAX_PROMPT_CHARS = 6000
+RunStatus = Literal["completed", "completed_with_issues", "failed", "cancelled"]
 
 
-def _project_context(ws: Workspace) -> ProjectContext:
-    meta = ws.meta
-    return ProjectContext(
-        previous_plan=Plan.model_validate(meta.plan) if meta.plan else None,
-        integration_contract=meta.integration_contract,
-        file_summaries=meta.file_summaries,
-        existing_files=ws.list_files(),
-        previous_requests=[r.prompt for r in meta.runs if r.status != "failed"],
-    )
+@dataclass
+class RunOutcome:
+    status: RunStatus
+    summary: str = ""
+    plan: Optional[Plan] = None
+    integration_contract: str = ""
+    file_summaries: dict[str, str] = field(default_factory=dict)
+    files_changed: list[str] = field(default_factory=list)
+    issues: list[ValidationIssue] = field(default_factory=list)
+    repair_rounds: int = 0
+    error: Optional[ChefError] = None
+    elapsed_s: float = 0.0
+
+    @property
+    def validation_passed(self) -> Optional[bool]:
+        if self.status not in ("completed", "completed_with_issues"):
+            return None
+        return not any(i.severity == "error" for i in self.issues)
+
+
+def validate_prompt(prompt: str) -> str:
+    prompt = (prompt or "").strip()
+    if not prompt:
+        raise ChefError("invalid_prompt", "Please describe what you want to build.")
+    if len(prompt) > MAX_PROMPT_CHARS:
+        raise ChefError("invalid_prompt", f"The request is too long (max {MAX_PROMPT_CHARS} characters).")
+    return prompt
 
 
 def _recursion_limit(max_files: int, max_rounds: int) -> int:
@@ -46,54 +68,42 @@ def _recursion_limit(max_files: int, max_rounds: int) -> int:
 def run_chef(
     prompt: str,
     *,
-    project_id: Optional[str] = None,
+    workspace: Workspace,
+    credential: Credential,
     on_event: EventSink,
+    context: Optional[ProjectContext] = None,
+    mode: Literal["create", "modify"] = "create",
     cancel_event: Optional[threading.Event] = None,
     max_repair_rounds: Optional[int] = None,
     graph=None,
-) -> dict:
-    """Run the workflow synchronously. Returns the final RunRecord as a dict."""
+) -> RunOutcome:
+    """Run the workflow synchronously and return its outcome. Never raises for run failures."""
     from agent.graph import agent as default_graph
 
     settings = get_settings()
-    prompt = (prompt or "").strip()
-    if not prompt:
-        raise ChefError("invalid_prompt", "Please describe what you want to build.")
-    if len(prompt) > MAX_PROMPT_CHARS:
-        raise ChefError("invalid_prompt", f"The request is too long (max {MAX_PROMPT_CHARS} characters).")
-
-    ws = Workspace.open(project_id) if project_id else Workspace.create()
-    mode: Literal["create", "modify"] = "modify" if (project_id and ws.meta.plan) else "create"
+    prompt = validate_prompt(prompt)
     rounds = settings.max_repair_rounds if max_repair_rounds is None else max(0, min(5, max_repair_rounds))
-    lock = ws.lock()
-    if not lock.acquire(blocking=False):
-        raise ChefError("busy", "This project is already being worked on. Wait for the current run to finish.")
-
-    run = RunRecord(run_id=uuid.uuid4().hex[:12], prompt=prompt, mode=mode)
-    ws.meta.runs.append(run)
-    ws.save()
     cancel_event = cancel_event or threading.Event()
     started = time.perf_counter()
-    tokens: dict[str, int] = {}
+    workspace.ensure()
 
     def forward(event: dict) -> None:
-        if event.get("type") == "llm_call":
-            agent = event.get("agent", "unknown")
-            tokens[agent] = tokens.get(agent, 0) + event.get("input_tokens", 0) + event.get("output_tokens", 0)
         try:
             on_event(event)
-        except Exception:  # a broken client must never break the run
+        except Exception:  # a broken sink must never break the run
             log.debug("event sink failed", exc_info=True)
-
-    forward({"type": "run_started", "ts": now_ms(), "run_id": run.run_id, "project_id": ws.id,
-             "mode": mode, "prompt": prompt, "max_repair_rounds": rounds})
 
     final_state: dict = {}
     try:
         stream = (graph or default_graph).stream(
-            {"user_prompt": prompt, "mode": mode, "context": _project_context(ws), "repair_round": 0},
+            {"user_prompt": prompt, "mode": mode, "context": context or ProjectContext(), "repair_round": 0},
             config={
-                "configurable": {"workspace": ws, "cancel_event": cancel_event, "max_repair_rounds": rounds},
+                "configurable": {
+                    "workspace": workspace,
+                    "cancel_event": cancel_event,
+                    "max_repair_rounds": rounds,
+                    "chat_model": build_chat_model(credential),
+                },
                 "recursion_limit": _recursion_limit(settings.max_files, rounds),
             },
             stream_mode=["custom", "updates"],
@@ -109,38 +119,34 @@ def run_chef(
                         final_state.update(update)
                     forward({"type": "node_completed", "ts": now_ms(), "node": node})
 
-        errors = [i for i in final_state.get("issues") or [] if i.severity == "error"]
-        run.status = final_state.get("status", "completed")
-        run.summary = final_state.get("final_summary", "")
-        run.validation_passed = not errors
-        run.issues = [i.model_dump() for i in final_state.get("issues") or []]
-        run.files_changed = final_state.get("written_files", [])
-        run.repair_rounds = final_state.get("repair_round", 0)
+        task_plan = final_state.get("task_plan")
+        return RunOutcome(
+            status=final_state.get("status", "completed"),
+            summary=final_state.get("final_summary", ""),
+            plan=final_state.get("plan"),
+            integration_contract=task_plan.integration_contract if task_plan else "",
+            file_summaries=final_state.get("file_summaries", {}),
+            files_changed=final_state.get("written_files", []),
+            issues=final_state.get("issues") or [],
+            repair_rounds=final_state.get("repair_round", 0),
+            elapsed_s=round(time.perf_counter() - started, 1),
+        )
     except BaseException as exc:  # noqa: BLE001 - mapped to a safe error below
         err = to_chef_error(exc)
         if isinstance(exc, RunCancelled):
-            run.status = "cancelled"
+            status: RunStatus = "cancelled"
         else:
-            run.status = "failed"
+            status = "failed"
             if err.code == "internal_error":
-                log.exception("Run %s failed", run.run_id)
+                log.exception("Run failed")
             else:
-                log.warning("Run %s failed: %s", run.run_id, err.code)
-        run.error = err.to_dict()
+                log.warning("Run failed: %s", err.code)
         forward({"type": "error", "ts": now_ms(), **err.to_dict()})
-    finally:
-        run.finished_at = utcnow()
-        run.elapsed_s = round(time.perf_counter() - started, 1)
-        run.tokens = tokens
-        # Re-read the meta so we don't overwrite what finalize_node saved.
-        ws._meta = None
-        meta = ws.meta
-        meta.runs = [r for r in meta.runs if r.run_id != run.run_id] + [run]
-        if not meta.plan and not ws.list_files():
-            meta.name = prompt[:60]
-        ws.save()
-        lock.release()
-
-    if run.status in ("completed", "completed_with_issues"):
-        forward({"type": "run_completed", "ts": now_ms(), "run": run.model_dump(), "project": ws.detail()})
-    return run.model_dump()
+        return RunOutcome(
+            status=status,
+            plan=final_state.get("plan"),
+            files_changed=final_state.get("written_files", []),
+            file_summaries=final_state.get("file_summaries", {}),
+            error=err,
+            elapsed_s=round(time.perf_counter() - started, 1),
+        )
