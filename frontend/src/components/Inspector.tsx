@@ -1,5 +1,6 @@
 import {
-  AlertTriangle, ArrowRightLeft, CheckCircle2, ChevronRight, Copy, Download, FileCode2, FolderOpen,
+  Copy,
+  AlertTriangle, ArrowRightLeft, CheckCircle2, ChevronRight, Download, FileCode2, FolderOpen,
   Loader2, RotateCcw, Wrench, XCircle,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
@@ -33,6 +34,8 @@ interface Props {
   openFile: string | null;
   onOpenFile: (p: string | null) => void;
   onToast: (tone: 'info' | 'success' | 'error', text: string) => void;
+  /** Open-folder is a local-development convenience for admins only. */
+  canReveal?: boolean;
 }
 
 export default function Inspector(p: Props) {
@@ -44,10 +47,11 @@ export default function Inspector(p: Props) {
 
   return (
     <section className="flex h-full min-h-0 flex-col" aria-label="Project inspector">
-      <div className="flex gap-1 overflow-x-auto border-b border-line px-3 pt-3" role="tablist">
+      <div className="flex gap-0.5 overflow-x-auto border-b border-line px-2 pt-3 [scrollbar-width:none] sm:gap-1 sm:px-3 max-[359px]:[mask-image:linear-gradient(to_right,#000_82%,transparent)]" role="tablist">
         {TABS.map((t) => (
-          <button key={t.id} role="tab" aria-selected={p.tab === t.id} onClick={() => p.onTab(t.id)}
-            className={`relative shrink-0 rounded-t-lg px-3 pt-1.5 pb-2.5 text-[13px] font-medium transition-colors ${p.tab === t.id ? 'text-signal' : 'text-dim hover:text-haze'}`}>
+          <button key={t.id} role="tab" aria-selected={p.tab === t.id}
+            onClick={(e) => { p.onTab(t.id); e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' }); }}
+            className={`relative shrink-0 rounded-t-lg px-2 pt-1.5 pb-2.5 text-[13px] sm:px-3 font-medium transition-colors ${p.tab === t.id ? 'text-signal' : 'text-dim hover:text-haze'}`}>
             {t.label}
             {t.id === 'checks' && issueCount > 0 && <span className="ml-1.5 rounded-full bg-amber/15 px-1.5 text-[11px] text-amber">{issueCount}</span>}
             {p.tab === t.id && <span className="absolute inset-x-2 -bottom-px h-0.5 rounded-full bg-gradient-to-r from-ion to-arc" />}
@@ -57,7 +61,7 @@ export default function Inspector(p: Props) {
       <div className="min-h-0 flex-1 overflow-y-auto">
         {p.tab === 'activity' && <Activity items={live?.timeline ?? []} agent={p.selectedAgent} onClear={p.onClearAgent} hasProject={!!p.project} />}
         {p.tab === 'tasks' && <Tasks tasks={live?.tasks ?? []} contract={contract} onOpenFile={(f) => { p.onOpenFile(f); p.onTab('files'); }} />}
-        {p.tab === 'files' && <Files project={p.project} open={p.openFile} onOpen={p.onOpenFile} onToast={p.onToast} />}
+        {p.tab === 'files' && <Files project={p.project} open={p.openFile} onOpen={p.onOpenFile} onToast={p.onToast} canReveal={p.canReveal} />}
         {p.tab === 'plan' && <PlanView plan={plan} />}
         {p.tab === 'checks' && <Checks reports={reports} onOpenFile={(f) => { p.onOpenFile(f); p.onTab('files'); }} />}
         {p.tab === 'runs' && <Runs project={p.project} />}
@@ -165,7 +169,7 @@ function Tasks({ tasks, contract, onOpenFile }: { tasks: TaskState[]; contract: 
 }
 
 // ── Files ───────────────────────────────────────────────────────────────────
-function Files({ project, open, onOpen, onToast }: { project: ProjectDetail | null; open: string | null; onOpen: (p: string | null) => void; onToast: Props['onToast'] }) {
+function Files({ project, open, onOpen, onToast, canReveal }: { project: ProjectDetail | null; open: string | null; onOpen: (p: string | null) => void; onToast: Props['onToast']; canReveal?: boolean }) {
   const [content, setContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -194,10 +198,6 @@ function Files({ project, open, onOpen, onToast }: { project: ProjectDetail | nu
       onToast('error', (e as Error).message);
     }
   };
-  const copyPath = async () => {
-    await navigator.clipboard.writeText(project.path);
-    onToast('success', 'Copied the folder path.');
-  };
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -205,8 +205,7 @@ function Files({ project, open, onOpen, onToast }: { project: ProjectDetail | nu
         <a href={api.downloadUrl(project.id)} className={`btn-primary flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs ${files.length ? '' : 'pointer-events-none opacity-40'}`}>
           <Download size={14} /> Download ZIP
         </a>
-        <button onClick={reveal} className="btn-ghost flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs"><FolderOpen size={14} /> Open folder</button>
-        <button onClick={copyPath} className="btn-ghost flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs" title={project.path}><Copy size={14} /> Copy path</button>
+        {canReveal && <button onClick={reveal} className="btn-ghost flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs"><FolderOpen size={14} /> Open folder</button>}
       </div>
       {!files.length ? <Empty>No files yet.</Empty> : open ? (
         <div className="flex min-h-0 flex-1 flex-col">
